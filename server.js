@@ -13,7 +13,7 @@ const {
   NEXTCLOUD_BASE_URL,
   NEXTCLOUD_USERNAME,
   NEXTCLOUD_PASSWORD,
-  NEXTCLOUD_FOLDER,
+  NEXTCLOUD_ROOT_FOLDER,
 } = process.env;
 
 const auth = {
@@ -21,54 +21,126 @@ const auth = {
   password: NEXTCLOUD_PASSWORD,
 };
 
-function davFolderUrl() {
-  return `${NEXTCLOUD_BASE_URL}/remote.php/dav/files/${encodeURIComponent(
-    NEXTCLOUD_USERNAME
-  )}/${NEXTCLOUD_FOLDER}/`;
+function encodePath(path) {
+  return path
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
 }
 
-app.get("/api/images", async (req, res) => {
+function davUrl(folderPath = "") {
+  const encodedUser = encodeURIComponent(NEXTCLOUD_USERNAME);
+  const encodedPath = encodePath(folderPath);
+
+  return `${NEXTCLOUD_BASE_URL}/remote.php/dav/files/${encodedUser}/${encodedPath}/`;
+}
+
+async function propfind(folderPath) {
+  const response = await axios({
+    method: "PROPFIND",
+    url: davUrl(folderPath),
+    auth,
+    headers: {
+      Depth: "1",
+    },
+  });
+
+  const parser = new XMLParser({
+    ignoreAttributes: false,
+  });
+
+  const data = parser.parse(response.data);
+  const responses = data["d:multistatus"]["d:response"];
+
+  return Array.isArray(responses) ? responses : [responses];
+}
+
+function extractNameFromHref(href) {
+  const decoded = decodeURIComponent(href);
+  return decoded.split("/").filter(Boolean).pop();
+}
+
+function isDirectory(item) {
+  const propstat = item["d:propstat"];
+  const prop = Array.isArray(propstat)
+    ? propstat[0]["d:prop"]
+    : propstat["d:prop"];
+
+  return prop["d:resourcetype"] && prop["d:resourcetype"]["d:collection"] !== undefined;
+}
+
+function isImageFile(name) {
+  return /\.(jpg|jpeg|png)$/i.test(name);
+}
+
+app.get("/api/folders", async (req, res) => {
   try {
-    const response = await axios({
-      method: "PROPFIND",
-      url: davFolderUrl(),
-      auth,
-      headers: {
-        Depth: "1",
-      },
-    });
+    const rootFolder = NEXTCLOUD_ROOT_FOLDER;
+    const items = await propfind(rootFolder);
 
-    const parser = new XMLParser({
-      ignoreAttributes: false,
-    });
-
-    const data = parser.parse(response.data);
-    const responses = data["d:multistatus"]["d:response"];
-
-    const files = responses
-      .map((item) => {
-        const href = item["d:href"];
-        const decoded = decodeURIComponent(href);
-        const name = decoded.split("/").filter(Boolean).pop();
-
-        return name;
+    const folders = items
+      .filter((item) => {
+        const name = extractNameFromHref(item["d:href"]);
+        return name !== rootFolder.split("/").filter(Boolean).pop();
       })
-      .filter((name) => /\.(jpg|jpeg|png)$/i.test(name));
+      .filter(isDirectory)
+      .map((item) => {
+        const name = extractNameFromHref(item["d:href"]);
+        return {
+          name,
+          path: `${rootFolder}/${name}`,
+        };
+      });
 
-    res.json(files);
+    res.json(folders);
   } catch (error) {
+    console.error("Folders error:", error.response?.status, error.message);
     res.status(500).json({
-      message: "Failed to fetch images from Nextcloud",
+      message: "Failed to fetch folders",
       error: error.message,
     });
   }
 });
 
-app.get("/api/images/:filename", async (req, res) => {
+app.get("/api/images", async (req, res) => {
   try {
-    const filename = req.params.filename;
+    const folderPath = req.query.folder;
 
-    const fileUrl = `${davFolderUrl()}${encodeURIComponent(filename)}`;
+    if (!folderPath) {
+      return res.status(400).json({
+        message: "folder query parameter is required",
+      });
+    }
+
+    const items = await propfind(folderPath);
+
+    const images = items
+      .filter((item) => !isDirectory(item))
+      .map((item) => extractNameFromHref(item["d:href"]))
+      .filter(isImageFile);
+
+    res.json(images);
+  } catch (error) {
+    console.error("Images error:", error.response?.status, error.message);
+    res.status(500).json({
+      message: "Failed to fetch images",
+      error: error.message,
+    });
+  }
+});
+
+app.get("/api/image", async (req, res) => {
+  try {
+    const { folder, filename } = req.query;
+
+    if (!folder || !filename) {
+      return res.status(400).json({
+        message: "folder and filename are required",
+      });
+    }
+
+    const fileUrl = `${davUrl(folder)}${encodeURIComponent(filename)}`;
 
     const response = await axios.get(fileUrl, {
       auth,
@@ -80,15 +152,13 @@ app.get("/api/images/:filename", async (req, res) => {
     res.send(Buffer.from(response.data));
   } catch (error) {
     console.error("Image load error:", error.response?.status, error.message);
-
     res.status(404).json({
       message: "Image not found",
-      status: error.response?.status,
       error: error.message,
     });
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend running on http://localhost:${PORT}`);
+  console.log(`Backend running on port ${PORT}`);
 });
